@@ -5,9 +5,42 @@ struct TunnelListView: View {
     @Environment(TunnelManager.self) private var tunnelManager
     @Binding var selection: UUID?
 
+    @Binding var search: String
+
+    private var visibleItems: [SidebarItem] {
+        guard !search.isEmpty else { return tunnelManager.items }
+        var result: [SidebarItem] = []
+        var group: GroupDivider?
+        var includeGroup = false
+        for item in tunnelManager.items {
+            if let divider = item.divider {
+                group = divider
+                includeGroup = divider.title.localizedCaseInsensitiveContains(search)
+                if includeGroup { result.append(item) }
+            } else if let tunnel = item.tunnel,
+                      includeGroup || matches(tunnel) {
+                if !includeGroup, let divider = group {
+                    result.append(.divider(divider))
+                    group = nil
+                }
+                result.append(item)
+            }
+        }
+        return result
+    }
+
+    private func matches(_ tunnel: Tunnel) -> Bool {
+        let fields = [tunnel.name, tunnel.host, tunnel.mappingsSummary, tunnel.proxyJump ?? ""]
+        return fields.contains { $0.localizedCaseInsensitiveContains(search) }
+            || tunnel.portMappings.contains {
+                ($0.forward != .reverseDynamic && $0.localHost.localizedCaseInsensitiveContains(search))
+                    || ($0.forward != .dynamic && $0.remoteHost.localizedCaseInsensitiveContains(search))
+            }
+    }
+
     var body: some View {
         List(selection: $selection) {
-            ForEach(tunnelManager.items) { item in
+            ForEach(visibleItems) { item in
                 switch item {
                 case .tunnel(let tunnel):
                     TunnelRow(tunnel: tunnel)
@@ -31,6 +64,7 @@ struct TunnelListView: View {
 
                             Button {
                                 let clone = tunnelManager.cloneTunnel(tunnel)
+                                search = ""
                                 selection = clone.id
                             } label: {
                                 Label("Clone", systemImage: "doc.on.doc")
@@ -38,6 +72,7 @@ struct TunnelListView: View {
 
                             Button {
                                 let divider = tunnelManager.addDivider(after: tunnel.id)
+                                search = ""
                                 selection = divider.id
                             } label: {
                                 Label("Add Divider Below", systemImage: "rectangle.dashed")
@@ -81,36 +116,22 @@ struct TunnelListView: View {
                         }
                 }
             }
-            .onMove { tunnelManager.moveItems(from: $0, to: $1) }
+            .onMove { source, destination in
+                if search.isEmpty { tunnelManager.moveItems(from: source, to: destination) }
+            }
             .onDelete(perform: deleteItems)
+            .moveDisabled(!search.isEmpty)
         }
+        // Switching between filtered rows and the full, reorderable list
+        // changes indices. Keep the selection by ID without reusing stale rows.
+        .id(search.isEmpty)
         .listStyle(.sidebar)
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    let divider = tunnelManager.addDivider(after: selection)
-                    selection = divider.id
-                } label: {
-                    Image(systemName: "rectangle.dashed")
-                }
-                .help("Add a group divider")
-            }
-
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    tunnelManager.addTunnel()
-                    selection = tunnelManager.tunnels.last?.id
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .help("Add new tunnel")
-            }
-        }
     }
 
     private func deleteItems(at offsets: IndexSet) {
         // Resolve items before mutating, since deletes shift indices.
-        let targets = offsets.map { tunnelManager.items[$0] }
+        let items = visibleItems
+        let targets = offsets.map { items[$0] }
         for item in targets {
             if selection == item.id { selection = nil }
             switch item {
@@ -141,20 +162,10 @@ struct TunnelRow: View {
                     .fontWeight(.medium)
                     .lineLimit(1)
 
-                if let lastError {
-                    Text(lastError)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                } else {
-                    Text(tunnel.mappingsSummary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                TunnelSubtitle(tunnel: tunnel)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 7)
         .help(lastError ?? "")
     }
 }
@@ -164,6 +175,12 @@ struct TunnelRow: View {
 @MainActor
 struct DividerRow: View {
     let divider: GroupDivider
+    @Environment(TunnelManager.self) private var tunnelManager
+
+    private var members: [Tunnel] {
+        tunnelManager.items.drop(while: { $0.id != divider.id }).dropFirst()
+            .prefix(while: { $0.divider == nil }).compactMap(\.tunnel)
+    }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -177,23 +194,25 @@ struct DividerRow: View {
                     .italic()
                     .foregroundStyle(.tertiary)
             } else {
-                Text(divider.title.uppercased())
+                Text(divider.title)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
 
-            Rectangle()
-                .fill(.secondary.opacity(0.25))
-                .frame(height: 1)
+            Spacer()
+            Text(verbatim: "\(members.filter { tunnelManager.status(for: $0) == .connected }.count) / \(members.count)")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
         }
-        .padding(.vertical, 4)
+        .padding(.top, 10)
+        .padding(.bottom, 3)
         .contentShape(Rectangle())
     }
 }
 
 #Preview {
-    TunnelListView(selection: .constant(nil))
+    TunnelListView(selection: .constant(nil), search: .constant(""))
         .environment(TunnelManager())
         .frame(width: 250)
 }

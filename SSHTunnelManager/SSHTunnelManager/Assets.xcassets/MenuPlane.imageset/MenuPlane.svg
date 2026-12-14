@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="22" height="18" viewBox="0 0 22 18">
+  <g transform="translate(12.4 7.55) scale(.855) rotate(-36)">
+    <path d="M-4.4-6.2C-2.9-11.8 2.3-10 2.3 0S-2.9 11.8-4.4 6.2" fill="none" stroke="black" stroke-width="1.55" stroke-linecap="round"/>
+    <path d="M-.1-3.65L-9.2-6.6Q-10.6-7.05-9.85-5.75L-6.35-.65L.45-.38Q.42-2.1-.1-3.65Z
+             M-.1 3.65L-9.2 6.6Q-10.6 7.05-9.85 5.75L-6.35.65L.45.38Q.42 2.1-.1 3.65Z
+             M4-2.35L10.15-.55Q11.5 0 10.15.55L4 2.35Q4.25 0 4-2.35Z"/>
+  </g>
+</svg>

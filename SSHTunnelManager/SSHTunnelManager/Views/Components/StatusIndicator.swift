@@ -60,3 +60,13 @@ struct StatusIndicator: View {
     }
     .padding()
 }
+
+extension ConnectionStatus {
+    var title: LocalizedStringKey {
+        switch self {
+        case .disconnected: "Disconnected"
+        case .connecting: "Connecting..."
+        case .connected: "Connected"
+        }
+    }
+}
