@@ -1,12 +1,16 @@
 import Foundation
 
 /// How a port mapping forwards traffic.
-enum ForwardType: String, Codable, Hashable {
+enum ForwardType: String, Codable, Hashable, CaseIterable {
     case local      // ssh -L : a fixed local→remote port forward
     case remote     // ssh -R : a fixed remote→local port forward (the remote
                     // host binds the port; traffic arriving there is sent
                     // back to this Mac)
     case dynamic    // ssh -D : a SOCKS proxy (destinations chosen per request)
+    case reverseDynamic // ssh -R [bind_address:]port, with no fixed target
+
+    var listensRemotely: Bool { self == .remote || self == .reverseDynamic }
+    var isDynamic: Bool { self == .dynamic || self == .reverseDynamic }
 }
 
 struct PortMapping: Identifiable, Codable, Hashable {
@@ -33,6 +37,34 @@ struct PortMapping: Identifiable, Codable, Hashable {
         self.remotePort = remotePort
     }
 
+    var listener: String {
+        forward.listensRemotely ? "\(remoteHost):\(remotePort)" : "\(localHost):\(localPort)"
+    }
+
+    var forwardArguments: [String] {
+        switch forward {
+        case .local: ["-L", "\(listener):\(remoteHost):\(remotePort)"]
+        case .remote: ["-R", "\(listener):\(localHost):\(localPort)"]
+        case .dynamic: ["-D", listener]
+        case .reverseDynamic: ["-R", listener]
+        }
+    }
+
+    // A wildcard listener is reachable on loopback on the listening machine.
+    var proxyAddress: String {
+        forward.listensRemotely ? Self.loopbackAddress(remoteHost, remotePort) : localAddress
+    }
+
+    var localAddress: String { Self.loopbackAddress(localHost, localPort) }
+
+    private static func loopbackAddress(_ host: String, _ port: Int) -> String {
+        switch host {
+        case "*", "0.0.0.0": "127.0.0.1:\(port)"
+        case "::", "[::]": "[::1]:\(port)"
+        default: "\(host):\(port)"
+        }
+    }
+
     enum CodingKeys: String, CodingKey {
         case id, forward, localHost, localPort, remoteHost, remotePort
     }
@@ -56,6 +88,7 @@ struct Tunnel: Identifiable, Codable, Hashable {
     var port: Int              // SSH port (default 22)
     var portMappings: [PortMapping]
     var identityFile: String?  // Path to identity file (~/.ssh/id_rsa)
+    var muteNotifications = false
     var autoConnect: Bool      // Connect on app launch
     var useAlias: Bool         // Use host as SSH config alias (no -i, no -p unless non-22)
 
@@ -179,7 +212,7 @@ struct Tunnel: Identifiable, Codable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, host, port, portMappings, identityFile, autoConnect, useAlias
+        case id, name, host, port, portMappings, identityFile, autoConnect, useAlias, muteNotifications
         case connectTimeout, serverAliveInterval, serverAliveCountMax
         case compression, disableTCPKeepAlive, skipHostKeyCheck, proxyJump, extraOptions
         case localCommand
@@ -196,6 +229,7 @@ struct Tunnel: Identifiable, Codable, Hashable {
         host = try container.decode(String.self, forKey: .host)
         port = try container.decode(Int.self, forKey: .port)
         identityFile = try container.decodeIfPresent(String.self, forKey: .identityFile)
+        muteNotifications = try container.decodeIfPresent(Bool.self, forKey: .muteNotifications) ?? false
         autoConnect = try container.decode(Bool.self, forKey: .autoConnect)
         useAlias = try container.decodeIfPresent(Bool.self, forKey: .useAlias) ?? false
         // Absent in older configs — nil keeps the previous hardcoded behavior.
@@ -244,6 +278,7 @@ struct Tunnel: Identifiable, Codable, Hashable {
         try container.encode(port, forKey: .port)
         try container.encode(portMappings, forKey: .portMappings)
         try container.encodeIfPresent(identityFile, forKey: .identityFile)
+        if muteNotifications { try container.encode(true, forKey: .muteNotifications) }
         try container.encode(autoConnect, forKey: .autoConnect)
         try container.encode(useAlias, forKey: .useAlias)
         try container.encodeIfPresent(connectTimeout, forKey: .connectTimeout)
@@ -259,9 +294,64 @@ struct Tunnel: Identifiable, Codable, Hashable {
         try container.encodeIfPresent(controlPath, forKey: .controlPath)
     }
 
+    /// Show existing -R options without changing their order or adding them twice.
+    var extraReverseForwards: [String] {
+        var tokens = (extraOptions ?? "").split(whereSeparator: \.isWhitespace).makeIterator()
+        var forwards: [String] = []
+        while let token = tokens.next() {
+            if token == "-R", let value = tokens.next() {
+                forwards.append(String(value))
+            } else if token.hasPrefix("-R"), token.count > 2 {
+                forwards.append(String(token.dropFirst(2)))
+            }
+        }
+        return forwards
+    }
+
+    // The old editor stored reverse SOCKS as a standalone -R option.
+    // Only expand an unambiguous TCP listener. Keep mixed options, socket
+    // paths and custom client arguments intact, in their original order.
+    var expandedReverseProxy: Tunnel {
+        guard let extraOptions, customCommand?.isEmpty != false else { return self }
+        let tokens = extraOptions.split(whereSeparator: \.isWhitespace)
+        let value: Substring
+        if tokens.count == 2, tokens[0] == "-R" {
+            value = tokens[1]
+        } else if tokens.count == 1, tokens[0].hasPrefix("-R") {
+            value = tokens[0].dropFirst(2)
+        } else {
+            return self
+        }
+        let fields = value.split(separator: ":", omittingEmptySubsequences: false)
+        guard fields.count == 2, !fields[0].isEmpty, !fields[0].contains("/"),
+              let port = Int(fields[1]), (1...65535).contains(port),
+              !portMappings.contains(where: { $0.id == id }) else { return self }
+        var draft = self
+        // Stable across view updates, without allocating a new ID on each read.
+        draft.portMappings.append(PortMapping(id: id, forward: .reverseDynamic,
+                                              remoteHost: String(fields[0]), remotePort: port))
+        draft.extraOptions = nil
+        return draft
+    }
+
+    // Opening the editor or changing an unrelated setting must not migrate
+    // the stored flag, or cause a reconnect just because it was displayed.
+    func preservingReverseOption(from source: Tunnel) -> Tunnel {
+        let expanded = source.expandedReverseProxy
+        guard expanded.portMappings.count > source.portMappings.count,
+              let proxy = expanded.portMappings.last,
+              let index = portMappings.firstIndex(of: proxy),
+              portMappings.count > 1, extraOptions == nil else { return self }
+        var saved = self
+        saved.portMappings.remove(at: index)
+        saved.extraOptions = source.extraOptions
+        return saved
+    }
+
     var mappingsSummary: String {
-        portMappings.map { m in
+        expandedReverseProxy.portMappings.map { m in
             switch m.forward {
+            case .reverseDynamic: return "R SOCKS :\(m.remotePort)"
             case .dynamic: return "SOCKS :\(m.localPort)"
             case .remote: return "R :\(m.remotePort) → :\(m.localPort)"
             case .local: return ":\(m.localPort) → :\(m.remotePort)"
@@ -269,8 +359,53 @@ struct Tunnel: Identifiable, Codable, Hashable {
         }.joined(separator: ", ")
     }
 
-    var localPortsSummary: String {
-        portMappings.map { ":\($0.localPort)" }.joined(separator: ", ")
+    mutating func appendMapping(avoiding tunnels: [Tunnel]) {
+        let highest = locallyBoundPorts.filter { (1...65535).contains($0) }.max() ?? 8079
+        portMappings.append(Self.availableMapping(startingAt: highest + 1, avoiding: tunnels + [self]))
+    }
+
+    static func availableMapping(startingAt start: Int = 8080, avoiding tunnels: [Tunnel]) -> PortMapping {
+        let used = Set(tunnels.flatMap(\.locallyBoundPorts))
+        let port = (min(start, 65536)..<65536).first { !used.contains($0) }
+            ?? (1024...65535).first { !used.contains($0) } ?? 8080
+        return PortMapping(localPort: port, remotePort: port)
+    }
+
+    var mappingError: String? {
+        func valid(_ host: String, _ port: Int) -> Bool {
+            !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (1...65535).contains(port)
+        }
+        var local = Set<String>()
+        // Recognize explicit TCP listeners in existing -R options. Leave
+        // socket paths and other forms untouched for the SSH client.
+        var remote = Set(extraReverseForwards.compactMap { value -> String? in
+            var parts = value.split(separator: ":", omittingEmptySubsequences: false)
+            if parts.count == 1 || parts.count == 3 { parts.insert("127.0.0.1", at: 0) }
+            guard parts.count == 2 || parts.count == 4, let port = Int(parts[1]) else { return nil }
+            return "\(parts[0].lowercased()):\(port)"
+        })
+        for mapping in portMappings {
+            guard mapping.forward == .reverseDynamic || valid(mapping.localHost, mapping.localPort),
+                  mapping.forward == .dynamic || valid(mapping.remoteHost, mapping.remotePort) else {
+                return String(localized: "Enter a host and a port from 1 to 65535.")
+            }
+            let unique = mapping.forward.listensRemotely
+                ? remote.insert("\(mapping.remoteHost.lowercased()):\(mapping.remotePort)").inserted
+                : local.insert("\(mapping.localHost.lowercased()):\(mapping.localPort)").inserted
+            if !unique { return String(localized: "Duplicate listening address in this tunnel.") }
+        }
+        return nil
+    }
+
+    var listeningPortsSummary: String {
+        expandedReverseProxy.portMappings.map { mapping in
+            switch mapping.forward {
+            case .local: return String(mapping.localPort)
+            case .reverseDynamic: return String(localized: "Reverse SOCKS \(String(mapping.remotePort))")
+            case .remote: return String(localized: "Remote \(String(mapping.remotePort))")
+            case .dynamic: return "SOCKS \(mapping.localPort)"
+            }
+        }.joined(separator: ", ")
     }
 
     /// Ports this tunnel binds on *this* Mac. Local forwards (-L) and SOCKS
@@ -279,7 +414,7 @@ struct Tunnel: Identifiable, Codable, Hashable {
     /// local-port check (conflict detection, the "already in use" pre-flight,
     /// the establish probe).
     var locallyBoundPorts: [Int] {
-        portMappings.filter { $0.forward != .remote }.map(\.localPort)
+        portMappings.filter { !$0.forward.listensRemotely }.map(\.localPort)
     }
 }
 
@@ -380,5 +515,19 @@ extension Array where Element == SidebarItem {
         }
         flush()
         return groups
+    }
+}
+
+extension Array where Element == SidebarItem {
+    func groupID(containing itemID: UUID?) -> UUID? {
+        guard let itemID else { return nil }
+        return prefix { $0.id != itemID }.compactMap(\.divider).last?.id
+    }
+
+    /// A group ends at the next divider, including when it has no tunnels.
+    mutating func insertTunnel(_ tunnel: Tunnel, in groupID: UUID?) {
+        let start = groupID.flatMap { id in firstIndex { $0.divider?.id == id } }.map { $0 + 1 } ?? 0
+        let end = self[start...].firstIndex { $0.divider != nil } ?? endIndex
+        insert(.tunnel(tunnel), at: end)
     }
 }

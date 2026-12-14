@@ -4,7 +4,11 @@ import UserNotifications
 
 @main
 struct SSHTunnelManagerApp: App {
+    @Environment(\.openWindow) private var openWindow
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+
+    @State private var menuIcon = MenuPlaneAnimation()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some Scene {
         // Menu Bar
@@ -12,23 +16,40 @@ struct SSHTunnelManagerApp: App {
             MenuBarView()
                 .environment(appDelegate.tunnelManager)
         } label: {
-            Image(systemName: "point.3.connected.trianglepath.dotted")
+            Image(nsImage: menuIcon.image)
+                .renderingMode(.template)
+                .accessibilityLabel("SSH Tunnel Manager")
         }
         .menuBarExtraStyle(.window)
+        .onChange(of: MenuPlaneAnimation.State(
+            pending: appDelegate.tunnelManager.pendingConnectionIDs,
+            failed: appDelegate.tunnelManager.failedConnectionIDs,
+            reduceMotion: reduceMotion
+        ), initial: true) { previous, current in
+            menuIcon.update(from: previous, to: current)
+        }
 
         // Main Settings Window
         Window("SSH Tunnel Manager", id: "main") {
             ContentView()
                 .environment(appDelegate.tunnelManager)
                 .frame(minWidth: 600, minHeight: 400)
+                .onAppear {
+                    NSApp.setActivationPolicy(.regular)
+                    NSApp.activate()
+                }
+                .onDisappear {
+                    NSApp.setActivationPolicy(.accessory)
+                }
         }
         .windowStyle(.automatic)
         .windowResizability(.contentSize)
-        .defaultSize(width: 800, height: 600)
+        .defaultSize(width: 1080, height: 730)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Tunnel") {
-                    appDelegate.tunnelManager.addTunnel()
+                    openWindow(id: "main")
+                    appDelegate.tunnelManager.newTunnelRequested = true
                 }
                 .keyboardShortcut("n", modifiers: .command)
             }
@@ -41,8 +62,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNoti
     let tunnelManager = TunnelManager()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Make app accessory - no dock icon, proper focus handling
-        NSApp.setActivationPolicy(.accessory)
+        // LSUIElement starts us in the menu bar until the management window opens.
         // Disable Sudden Termination - ensures cleanup handlers run
         ProcessInfo.processInfo.disableSuddenTermination()
 
@@ -60,25 +80,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNoti
             name: NSWorkspace.willPowerOffNotification,
             object: nil
         )
-
-        // Observe window closing to return focus to previous app
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleWindowClose),
-            name: NSWindow.willCloseNotification,
-            object: nil
-        )
-    }
-
-    @objc private func handleWindowClose(_ notification: Notification) {
-        // When Settings window closes, hide app to return focus to previous app
-        // Small delay to ensure window is fully closed
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            // Only hide if no windows are visible
-            if NSApp.windows.filter({ $0.isVisible && $0.className != "NSStatusBarWindow" }).isEmpty {
-                NSApp.hide(nil)
-            }
-        }
     }
 
     @objc private func workspaceWillPowerOff(_ notification: Notification) {

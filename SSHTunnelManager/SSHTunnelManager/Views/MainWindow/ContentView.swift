@@ -11,7 +11,17 @@ private let logger = Logger(
 struct ContentView: View {
     @Environment(TunnelManager.self) private var tunnelManager
     @State private var selectedID: UUID?
+    private struct EditorDraft: Identifiable {
+        let tunnel: Tunnel
+        var focusedMappingID: UUID?
+        var id: UUID { tunnel.id }
+    }
+
+    @State private var editor: EditorDraft?
+    @State private var search = ""
+    @State private var confirmDeletion = false
     @State private var showPreferences = false
+    @State private var notificationsEnabled = TunnelNotification.isEnabled
 
     private var selectedItem: SidebarItem? {
         guard let id = selectedID else { return nil }
@@ -21,57 +31,22 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             VStack(spacing: 0) {
-                TunnelListView(selection: $selectedID)
-
-                Divider()
-
-                // Action bar for the selected item (tunnel or divider)
-                if let item = selectedItem {
-                    HStack(spacing: 12) {
-                        Button {
-                            tunnelManager.moveItemUp(id: item.id)
-                        } label: {
-                            Image(systemName: "arrow.up")
-                        }
-                        .disabled(!tunnelManager.canMoveUp(id: item.id))
-                        .help("Move Up")
-
-                        Button {
-                            tunnelManager.moveItemDown(id: item.id)
-                        } label: {
-                            Image(systemName: "arrow.down")
-                        }
-                        .disabled(!tunnelManager.canMoveDown(id: item.id))
-                        .help("Move Down")
-
-                        Divider()
-                            .frame(height: 16)
-
-                        if case .tunnel(let tunnel) = item {
-                            Button {
-                                let clone = tunnelManager.cloneTunnel(tunnel)
-                                selectedID = clone.id
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                            }
-                            .help("Clone")
-                        }
-
-                        Spacer()
-
-                        Button(role: .destructive) {
-                            deleteSelected(item)
-                        } label: {
-                            Image(systemName: "trash")
-                        }
-                        .help("Delete")
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("All Tunnels").font(.headline)
+                        let count = tunnelManager.tunnels.filter { tunnelManager.status(for: $0) == .connected }.count
+                        Text("\(count) of \(tunnelManager.tunnels.count) connected")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.borderless)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-
-                    Divider()
+                    Spacer()
+                    Button { newTunnel() } label: { Image(systemName: "plus.circle").font(.title2) }
+                        .buttonStyle(.borderless)
+                        .help("Add new tunnel")
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                TunnelListView(selection: $selectedID, search: $search)
+                Divider()
 
                 HStack {
                     Button {
@@ -80,31 +55,75 @@ struct ContentView: View {
                         Label("Preferences", systemImage: "gearshape")
                             .font(.caption)
                     }
-                    .buttonStyle(.borderless)
                     .popover(isPresented: $showPreferences, arrowEdge: .bottom) {
-                        AppPreferencesView()
+                        AppPreferencesView(notificationsEnabled: $notificationsEnabled)
                     }
 
                     Spacer()
 
-                    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
-                        Text("v\(version)")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
+                    if let id = selectedID {
+                        Button { tunnelManager.moveItemUp(id: id) } label: { Image(systemName: "arrow.up") }
+                            .disabled(!tunnelManager.canMoveUp(id: id)).help("Move Up")
+                        Button { tunnelManager.moveItemDown(id: id) } label: { Image(systemName: "arrow.down") }
+                            .disabled(!tunnelManager.canMoveDown(id: id)).help("Move Down")
                     }
+                    Button {
+                        let divider = tunnelManager.addDivider(after: selectedID)
+                        search = ""
+                        selectedID = divider.id
+                    } label: { Image(systemName: "folder.badge.plus") }
+                    .help("Add a group divider")
                 }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
             }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 250, max: 350)
+            .navigationSplitViewColumnWidth(min: 212, ideal: 266, max: 350)
         } detail: {
             if let item = selectedItem {
                 switch item {
                 case .tunnel(let tunnel):
-                    TunnelDetailView(tunnel: tunnel)
+                    TunnelDetailView(tunnel: tunnel, notificationsEnabled: $notificationsEnabled) { draft, mappingID in
+                        editor = EditorDraft(tunnel: draft, focusedMappingID: mappingID)
+                    }
+                    .id(tunnel.id)
+                    .navigationTitle(tunnel.name)
+                    .navigationSubtitle(subtitle(for: tunnel))
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        HStack(spacing: 14) {
+                            Button {
+                                let clone = tunnelManager.cloneTunnel(tunnel)
+                                search = ""
+                                selectedID = clone.id
+                            } label: { Label("Clone Tunnel", systemImage: "doc.on.doc") }
+                            Button(role: .destructive) { confirmDeletion = true } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Delete")
+                            Spacer()
+                            Button { editor = EditorDraft(tunnel: tunnel) } label: {
+                                Label("Edit", systemImage: "slider.horizontal.3")
+                            }
+                        }
+                        .labelStyle(.titleAndIcon)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 12)
+                        .background(.bar)
+                        .overlay(alignment: .top) { Divider() }
+                        .confirmationDialog("Delete this tunnel?", isPresented: $confirmDeletion) {
+                            Button("Delete", role: .destructive) { deleteSelected(item) }
+                        } message: { Text(tunnel.name) }
+                    }
                 case .divider(let divider):
                     DividerDetailView(divider: divider)
                         .id(divider.id)
+                        .toolbar {
+                            Button(role: .destructive) { deleteSelected(item) } label: {
+                                Label("Delete Divider", systemImage: "trash")
+                            }
+                        }
                 }
             } else {
                 ContentUnavailableView {
@@ -113,13 +132,47 @@ struct ContentView: View {
                     Text("Select a tunnel or divider from the sidebar, or create a new one.")
                 } actions: {
                     Button("Add Tunnel") {
-                        tunnelManager.addTunnel()
-                        selectedID = tunnelManager.tunnels.last?.id
+                        newTunnel()
                     }
                     .buttonStyle(.borderedProminent)
                 }
             }
         }
+        .tint(.orange)
+        .searchable(text: $search, placement: .toolbar, prompt: "Search tunnels")
+        .onChange(of: selectedID) { confirmDeletion = false }
+        .onChange(of: tunnelManager.newTunnelRequested, initial: true) { _, requested in
+            if requested {
+                if editor == nil { newTunnel() }
+                tunnelManager.newTunnelRequested = false
+            }
+        }
+        .onChange(of: tunnelManager.items.isEmpty, initial: true) { _, empty in
+            if !empty && selectedID == nil { selectedID = tunnelManager.tunnels.first?.id }
+        }
+        .sheet(item: $editor) { draft in
+            let tunnel = draft.tunnel
+            TunnelEditor(tunnel: tunnel,
+                         groupID: selectedItem?.divider?.id ?? tunnelManager.items.groupID(containing: selectedID),
+                         original: tunnelManager.tunnels.first { $0.id == tunnel.id },
+                         focusedMappingID: draft.focusedMappingID) { saved, group in
+                tunnelManager.saveTunnel(saved, in: group)
+                search = ""
+                selectedID = saved.id
+            }
+        }
+    }
+
+    private func subtitle(for tunnel: Tunnel) -> String {
+        let groupID = tunnelManager.items.groupID(containing: tunnel.id)
+        let group = tunnelManager.items.first { $0.id == groupID }?.divider?.title ?? ""
+        let mappingCount = tunnel.expandedReverseProxy.portMappings.count
+        let count = mappingCount == 1 ? String(localized: "1 mapping") : String(localized: "\(mappingCount) mappings")
+        return group.isEmpty ? count : "\(group)  ·  \(count)"
+    }
+
+    private func newTunnel() {
+        editor = EditorDraft(tunnel: Tunnel(portMappings: [Tunnel.availableMapping(avoiding: tunnelManager.tunnels)]))
     }
 
     private func deleteSelected(_ item: SidebarItem) {
@@ -133,8 +186,7 @@ struct ContentView: View {
     }
 }
 
-/// Detail pane for a group divider — a single name field with the same
-/// focus/auto-save behavior as the tunnel editor.
+/// Detail pane for a group divider.
 @MainActor
 struct DividerDetailView: View {
     let divider: GroupDivider
@@ -192,7 +244,7 @@ struct DividerDetailView: View {
 struct AppPreferencesView: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var soundsEnabled = TunnelSound.isEnabled
-    @State private var notificationsEnabled = TunnelNotification.isEnabled
+    @Binding var notificationsEnabled: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {

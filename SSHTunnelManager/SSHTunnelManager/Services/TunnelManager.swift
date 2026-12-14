@@ -176,13 +176,22 @@ private func killProcessGroup() {
 @MainActor
 class TunnelManager {
     var items: [SidebarItem] = []
+    var newTunnelRequested = false
     var tunnels: [Tunnel] { items.tunnels }
     private var processIDs: [UUID: Int32] = [:]
     private var connectionStatus: [UUID: ConnectionStatus] = [:]
     private var shouldBeConnected: Set<UUID> = [] // Tracks desired state for reconnection
     private var connectingInFlight: Set<UUID> = [] // Tunnels whose SSH process is mid-startup
     private var establishedTunnels: Set<UUID> = [] // Connections that survived the grace period (gates feedback)
-    private var lastErrors: [UUID: String] = [:] // Why each tunnel last failed/dropped — sticky until it establishes or is stopped
+    // Keep the probe result separate from translated SSH errors so the editor
+    // can target the exact mapping and a stopped tunnel is never named as owner.
+    private var blockedPorts: [UUID: Int] = [:]
+    private struct ConnectionFailure {
+        let summary: String
+        let detail: String
+    }
+
+    private var lastErrors: [UUID: ConnectionFailure] = [:] // Why each tunnel last failed/dropped — sticky until it establishes or is stopped
     private let configStore = ConfigStore()
     private var reconnectTask: Task<Void, Never>?
 
@@ -282,15 +291,67 @@ class TunnelManager {
         connectionStatus[tunnel.id] == .connected
     }
 
+    // A running SSH process may still be negotiating the connection.
+    var pendingConnectionIDs: Set<UUID> {
+        Set(connectionStatus.compactMap { id, status in
+            status != .disconnected && !establishedTunnels.contains(id) &&
+                blockedPorts[id] == nil && lastErrors[id] == nil ? id : nil
+        })
+    }
+
+    var failedConnectionIDs: Set<UUID> {
+        Set(lastErrors.keys).union(blockedPorts.keys)
+    }
+
     func status(for tunnel: Tunnel) -> ConnectionStatus {
-        connectionStatus[tunnel.id] ?? .disconnected
+        // A spawned SSH process can still be negotiating or retrying a failed
+        // forward. Report it as connected only after the readiness check.
+        let state = connectionStatus[tunnel.id] ?? .disconnected
+        return state == .connected && !establishedTunnels.contains(tunnel.id) ? .connecting : state
     }
 
     /// Why the tunnel last failed to connect or dropped, if it isn't currently
     /// up. nil when it's connected or was stopped cleanly. Sticky across the
     /// auto-reconnect retries, so the reason stays put instead of flickering.
     func lastError(for tunnel: Tunnel) -> String? {
-        lastErrors[tunnel.id]
+        if let port = blockedPorts[tunnel.id] {
+            return portConflictMessage(for: tunnel, port: port)
+        }
+        return lastErrors[tunnel.id]?.detail
+    }
+
+    func failureSummary(for tunnel: Tunnel) -> String? {
+        if let port = blockedPorts[tunnel.id] {
+            return String(localized: "Port \(String(port)) in use")
+        }
+        return lastErrors[tunnel.id]?.summary
+    }
+
+    func blockedMapping(for tunnel: Tunnel) -> PortMapping? {
+        guard let port = blockedPorts[tunnel.id] else { return nil }
+        return tunnel.portMappings.first { !$0.forward.listensRemotely && $0.localPort == port }
+    }
+
+    private func portConflictMessage(for tunnel: Tunnel, port: Int) -> String {
+        // The preflight probe checks IPv4 loopback. A configured port, a
+        // newly spawned process or a different interface alone proves nothing.
+        let owners = tunnels.filter { other in
+            other.id != tunnel.id && establishedTunnels.contains(other.id)
+                && other.portMappings.contains {
+                    !$0.forward.listensRemotely && $0.localPort == port
+                        && ["127.0.0.1", "localhost", "0.0.0.0", "*"].contains($0.localHost.lowercased())
+                }
+        }
+        if owners.count == 1, let owner = owners.first, !owner.name.isEmpty {
+            return String(localized: "Local port \(String(port)) is in use by \(owner.name). Choose another port.")
+        }
+        return String(localized: "Local port \(String(port)) is in use. Choose another port.")
+    }
+
+    func activePortConflict(for tunnel: Tunnel) -> String? {
+        let ports = Set(tunnels.filter { $0.id != tunnel.id && isConnected($0) }.flatMap(\.locallyBoundPorts))
+        guard let port = tunnel.locallyBoundPorts.first(where: ports.contains) else { return nil }
+        return portConflictMessage(for: tunnel, port: port)
     }
 
     /// Local forward ports this tunnel shares with *other* configured tunnels.
@@ -350,45 +411,16 @@ class TunnelManager {
         // locally-bound forwards count — a remote forward (-R) binds on the
         // server, so its port isn't ours to check here.
         if let takenPort = tunnel.locallyBoundPorts.first(where: { isLocalPortOpen($0) }) {
-            // Two whole sentences rather than one spliced from a " by …" fragment:
-            // a translator can't reorder words around a pre-built fragment.
-            let owners = localPortConflicts(for: tunnel)[takenPort]?.joined(separator: ", ")
-            let reason: String
-            if let owners {
-                reason = String(localized: "Local port \(takenPort) is already in use by \(owners). Only one tunnel can bind it at a time.")
-            } else {
-                reason = String(localized: "Local port \(takenPort) is already in use. Only one tunnel can bind it at a time.")
-            }
-            lastErrors[tunnel.id] = reason
+            blockedPorts[tunnel.id] = takenPort
+            lastErrors.removeValue(forKey: tunnel.id)
             connectionStatus[tunnel.id] = .connecting // keep retrying; self-heals once the port frees
             logger.error("Tunnel \"\(tunnel.name, privacy: .public)\" cannot bind local port \(takenPort) — already in use")
             return
         }
 
-        // One forward flag per port mapping — -L for a local forward, -R for a
-        // remote forward, -D for a SOCKS proxy — all carried by a single ssh
-        // process.
-        var forwardArguments: [String] = []
-        for mapping in tunnel.portMappings {
-            switch mapping.forward {
-            case .local:
-                forwardArguments.append(contentsOf: [
-                    "-L", "\(mapping.localHost):\(mapping.localPort):\(mapping.remoteHost):\(mapping.remotePort)"
-                ])
-            case .remote:
-                // ssh -R [bind_address:]port:host:hostport. Fields stay consistent
-                // with -L/-D — Local* is always this Mac, Remote* the far side — so
-                // the server binds the Remote address and forwards back to the Local
-                // host:port here. (That's the reverse of -L's data direction.)
-                forwardArguments.append(contentsOf: [
-                    "-R", "\(mapping.remoteHost):\(mapping.remotePort):\(mapping.localHost):\(mapping.localPort)"
-                ])
-            case .dynamic:
-                forwardArguments.append(contentsOf: [
-                    "-D", "\(mapping.localHost):\(mapping.localPort)"
-                ])
-            }
-        }
+        blockedPorts.removeValue(forKey: tunnel.id)
+
+        let forwardArguments = tunnel.portMappings.flatMap(\.forwardArguments)
 
         let process = Process()
 
@@ -405,7 +437,10 @@ class TunnelManager {
             // sticky (like an invalid host) instead of letting the monitor flap.
             guard FileManager.default.isExecutableFile(atPath: executable) else {
                 logger.error("Refusing to start tunnel \"\(tunnel.name, privacy: .public)\": custom command \"\(executable, privacy: .public)\" is not an executable")
-                lastErrors[tunnel.id] = String(localized: "Custom SSH command isn’t an executable file: \(executable)")
+                lastErrors[tunnel.id] = ConnectionFailure(
+                    summary: String(localized: "Invalid SSH command"),
+                    detail: String(localized: "Custom SSH command isn’t an executable file: \(executable)")
+                )
                 shouldBeConnected.remove(tunnel.id)
                 connectionStatus[tunnel.id] = .disconnected
                 return
@@ -601,7 +636,9 @@ class TunnelManager {
         lastErrors.removeValue(forKey: tunnelID)
         if establishedTunnels.insert(tunnelID).inserted {
             TunnelSound.playConnected()
-            TunnelNotification.notifyConnected(tunnelName: tunnelName)
+            if tunnels.first(where: { $0.id == tunnelID })?.muteNotifications == false {
+                TunnelNotification.notifyConnected(tunnelName: tunnelName)
+            }
         }
     }
 
@@ -628,9 +665,10 @@ class TunnelManager {
             // never became "established" (silent), and a clean internal restart
             // isn't a drop — so no nuisance beeps.
             if wasEstablished && !cleanStop {
-                let tunnelName = tunnels.first(where: { $0.id == tunnelID })?.name ?? "Tunnel"
                 TunnelSound.playDisconnected()
-                TunnelNotification.notifyDisconnected(tunnelName: tunnelName)
+                if let tunnel = tunnels.first(where: { $0.id == tunnelID }), !tunnel.muteNotifications {
+                    TunnelNotification.notifyDisconnected(tunnelName: tunnel.name)
+                }
             }
         } else {
             connectionStatus[tunnelID] = .disconnected
@@ -642,48 +680,78 @@ class TunnelManager {
     /// OpenSSH wording isn't a stable API and varies by version/locale, so this
     /// degrades gracefully: a known phrase → a friendly line, otherwise the last
     /// non-empty stderr line, otherwise the exit code. It is never blank.
-    private func classifyFailure(stderr: String, exitCode: Int32) -> String {
+    private func classifyFailure(stderr: String, exitCode: Int32) -> ConnectionFailure {
         let s = stderr.lowercased()
         if s.contains("permission denied")
             || s.contains("too many authentication failures")
             || s.contains("no more authentication methods") {
-            return String(localized: "Authentication failed — check your key or identity file.")
+            return ConnectionFailure(
+                summary: String(localized: "Authentication failed"),
+                detail: String(localized: "Authentication failed — check your key or identity file.")
+            )
         }
         if s.contains("connection refused") {
-            return String(localized: "Connection refused — the SSH server may be down or on another port.")
+            return ConnectionFailure(
+                summary: String(localized: "Connection refused"),
+                detail: String(localized: "Connection refused — the SSH server may be down or on another port.")
+            )
         }
         if s.contains("operation timed out")
             || s.contains("connection timed out")
             || s.contains("no route to host")
             || s.contains("network is unreachable") {
-            return String(localized: "Host unreachable — check the network or a firewall.")
+            return ConnectionFailure(
+                summary: String(localized: "Host unreachable"),
+                detail: String(localized: "Host unreachable — check the network or a firewall.")
+            )
         }
         if s.contains("could not resolve hostname")
             || s.contains("name or service not known")
             || s.contains("nodename nor servname") {
-            return String(localized: "Couldn’t resolve the host name (DNS).")
+            return ConnectionFailure(
+                summary: String(localized: "DNS lookup failed"),
+                detail: String(localized: "Couldn’t resolve the host name (DNS).")
+            )
         }
         if s.contains("host key verification failed")
             || s.contains("remote host identification has changed") {
-            return String(localized: "Host key changed — enable “Skip host key check” if the host was recreated.")
+            return ConnectionFailure(
+                summary: String(localized: "Host key mismatch"),
+                detail: String(localized: "Host key changed — enable “Skip host key check” if the host was recreated.")
+            )
         }
         if s.contains("address already in use") || s.contains("cannot listen to port") {
-            return String(localized: "A local forward port is already in use.")
+            return ConnectionFailure(
+                summary: String(localized: "Local port in use"),
+                detail: String(localized: "A local forward port is already in use.")
+            )
         }
         if s.contains("remote port forwarding failed") {
-            return String(localized: "The server couldn’t bind the remote-forward port — it may already be in use there (or needs root for a port below 1024).")
+            return ConnectionFailure(
+                summary: String(localized: "Remote port bind failed"),
+                detail: String(localized: "The server couldn’t bind the remote-forward port — it may already be in use there (or needs root for a port below 1024).")
+            )
         }
         if s.contains("administratively prohibited") || s.contains("open failed") {
-            return String(localized: "The server refused the port forward.")
+            return ConnectionFailure(
+                summary: String(localized: "Forwarding denied"),
+                detail: String(localized: "The server refused the port forward.")
+            )
         }
         // Unknown wording — surface the last meaningful stderr line, else the code.
         if let line = stderr
             .split(whereSeparator: \.isNewline)
             .map({ $0.trimmingCharacters(in: .whitespaces) })
             .last(where: { !$0.isEmpty }) {
-            return line
+            return ConnectionFailure(
+                summary: String(localized: "Connection failed"),
+                detail: line
+            )
         }
-        return String(localized: "Disconnected unexpectedly (ssh exit \(exitCode)).")
+        return ConnectionFailure(
+            summary: String(localized: "Connection lost"),
+            detail: String(localized: "Disconnected unexpectedly (ssh exit \(exitCode)).")
+        )
     }
 
     func disconnect(tunnel: Tunnel) {
@@ -691,6 +759,7 @@ class TunnelManager {
         shouldBeConnected.remove(tunnel.id)
         connectingInFlight.remove(tunnel.id)
         establishedTunnels.remove(tunnel.id)
+        blockedPorts.removeValue(forKey: tunnel.id)
         // A deliberate stop is not a failure — clear any recorded reason.
         lastErrors.removeValue(forKey: tunnel.id)
 
@@ -774,14 +843,17 @@ class TunnelManager {
 
     // MARK: - Tunnel CRUD
 
-    func addTunnel() {
-        let newTunnel = Tunnel(
-            name: "New Tunnel",
-            host: "user@example.com",
-            port: 22
-        )
-        items.append(.tunnel(newTunnel))
-        Task { await saveTunnels() }
+    func saveTunnel(_ tunnel: Tunnel, in groupID: UUID?) {
+        if let existing = tunnels.first(where: { $0.id == tunnel.id }) {
+            if items.groupID(containing: tunnel.id) != groupID {
+                items.removeAll { $0.id == tunnel.id }
+                items.insertTunnel(existing, in: groupID)
+            }
+            updateTunnel(tunnel)
+        } else {
+            items.insertTunnel(tunnel, in: groupID)
+            Task { await saveTunnels() }
+        }
     }
 
     func deleteTunnel(_ tunnel: Tunnel) {
@@ -803,8 +875,7 @@ class TunnelManager {
 
         // Restart an active tunnel so new settings take effect (the old code
         // disconnected but never reconnected). Skip the restart when only
-        // cosmetic fields like the name changed, to avoid needless flapping —
-        // the detail view auto-saves on every focus change.
+        // cosmetic fields like the name changed, to avoid needless flapping.
         let wasActive = shouldBeConnected.contains(tunnel.id) || processIDs[tunnel.id] != nil
         let needsRestart = wasActive && !existing.hasSameConnection(as: tunnel)
         if needsRestart {
